@@ -298,25 +298,54 @@ const Core = (() => {
 
   function med(a) { const s = Array.from(a).sort((x, y) => x - y); return s[s.length >> 1]; }
 
-  // r,g,b: profilo lungo l'asse della resistenza (già bilanciato), lunghezza N
+  // r,g,b: profilo lungo l'asse della resistenza, lunghezza N; sp: lucentezza per colonna
+  const NOM = {beige: [215,185,140], blue: [95,145,205]};
   function analyze(r, g, b, N, sp) {
-    const L = []; for (let x = 0; x < N; x++) L.push(lab(r[x], g[x], b[x]));
-    // colore del corpo: il cluster più popoloso cercato nella parte centrale
-    let bestC = -1, bi = 0;
-    for (let i = Math.floor(N*0.15); i < Math.ceil(N*0.85); i += 2) {
-      let c = 0; for (let j = Math.floor(N*0.2); j < Math.ceil(N*0.8); j++) if (dE(L[i], L[j]) < 9) c++;
+    const raw = []; for (let x = 0; x < N; x++) raw.push(lab(r[x], g[x], b[x]));
+    const medLab = xs => [0,1,2].map(k => med(xs.map(x => raw[x][k])));
+    const dS = (a, b2) => Math.hypot((a[0]-b2[0])*0.5, a[1]-b2[1], a[2]-b2[2]);
+    const chroma = v => Math.hypot(v[1], v[2]);
+    // 1. colore del corpo: il gruppo più numeroso al centro, scartando foglio e ombre (grigi neutri)
+    const refs = [medLab([0,1,2,3]), medLab([N-1,N-2,N-3,N-4])];
+    const c0 = Math.floor(N*0.15), c1 = Math.ceil(N*0.85);
+    let bestC = -1, bi = Math.floor(N/2);
+    for (let i = c0; i < c1; i += 2) {
+      if (refs.some(rf => dE(raw[i], rf) < 12)) continue;
+      let c = 0; for (let j = c0; j < c1; j++) if (dS(raw[i], raw[j]) < 7) c++;
+      if (chroma(raw[i]) < 7) c *= 0.5;
       if (c > bestC) { bestC = c; bi = i; }
     }
-    const mem = L.filter(v => dE(v, L[bi]) < 9);
-    const body = [0,1,2].map(k => mem.reduce((s, v) => s + v[k], 0) / mem.length);
-    const raw = L.map(v => dE(v, body));
-    const ds = raw.map((v, i) => (raw[Math.max(0,i-1)] + v + raw[Math.min(N-1,i+1)]) / 3);
-    const srt = [...ds].sort((a, b) => a - b);
-    const thr = Math.min(15, Math.max(8, srt[Math.floor(N*0.95)] * 0.3));
+    const bodyRef = raw[bi];
+    // 2. sfondo ai due lati: simile al bordo del riquadro, oppure grigio neutro che non è corpo (foglio, reoforo, ombra della testa)
+    const isBg = (x, rf) => dE(raw[x], rf) < 14 || (chroma(raw[x]) < 8 && dS(raw[x], bodyRef) > 10);
+    const scan = (from, dir, rf) => {
+      let x = from;
+      while (x >= 0 && x < N && (isBg(x, rf) || (x+dir >= 0 && x+dir < N && isBg(x+dir, rf)))) x += dir;
+      return x;
+    };
+    let e0 = scan(0, 1, refs[0]), e1 = scan(N-1, -1, refs[1]);
+    if (e0 > N*0.45 || e0 >= bi) e0 = 0;
+    if (e1 < N*0.55 || e1 <= bi) e1 = N-1;
+    let bodyCols = []; for (let x = e0; x <= e1; x++) if (dS(raw[x], bodyRef) < 7) bodyCols.push(x);
+    if (!bodyCols.length) bodyCols = [bi];
+    const bodyRgb = [r, g, b].map(ch => Math.max(1, med(bodyCols.map(x => ch[x]))));
+    // 3. il corpo fa da riferimento: normalizzo esposizione e dominante di colore
+    const bodyRaw = medLab(bodyCols);
+    const nom = bodyRaw[2] < -4 ? NOM.blue : NOM.beige;
+    const gain = nom.map((v, k) => Math.min(4, Math.max(0.4, v / bodyRgb[k])));
+    const L = []; for (let x = 0; x < N; x++) L.push(lab(r[x]*gain[0], g[x]*gain[1], b[x]*gain[2]));
+    const body = [0,1,2].map(k => med(bodyCols.map(x => L[x][k])));
+    const bodySp = sp ? med(bodyCols.map(x => sp[x])) : 0;
+    // 4. distanza dal corpo e segmentazione dentro il corpo
+    const rawD = L.map(v => dS(v, body));
+    const ds = rawD.map((v, i) => (rawD[Math.max(0,i-1)] + v + rawD[Math.min(N-1,i+1)]) / 3);
+    const inside = []; for (let x = e0; x <= e1; x++) inside.push(ds[x]);
+    inside.sort((a, b2) => a - b2);
+    const thr = Math.min(15, Math.max(8, (inside[Math.floor(inside.length*0.95)] || 0) * 0.3));
     function runsAt(th) {
       const runs = []; let s = -1;
-      for (let x = 0; x <= N; x++) {
-        const on = x < N && ds[x] > th;
+      for (let x = e0; x <= e1 + 1; x++) {
+        const on = x <= e1 && ds[x] > th;
         if (on && s < 0) s = x;
         if (!on && s >= 0) { runs.push([s, x-1]); s = -1; }
       }
@@ -327,30 +356,48 @@ const Core = (() => {
       }
       return mg;
     }
-    const merged = runsAt(thr);
-    const bodyCols = []; for (let x = 0; x < N; x++) if (dE(L[x], body) < 9) bodyCols.push(x);
-    const bodySp = sp && bodyCols.length ? med(bodyCols.map(x => sp[x])) : 0;
-    const bs0 = merged.length && merged[0][0] === 0 ? merged[0][1] + 1 : 0;
-    const lastR = merged[merged.length-1];
-    const bs1 = lastR && lastR[1] === N-1 ? lastR[0] - 1 : N-1;
     const minW = Math.max(2, Math.round(N*0.012));
     const mk = ([a, b2]) => {
       const w = b2-a+1, ia = a + Math.floor(w*0.2), ib = b2 - Math.floor(w*0.2);
       const idx = []; for (let x = ia; x <= ib; x++) idx.push(x);
       const l = [0,1,2].map(k => med(idx.map(x => L[x][k])));
-      const rgb = [med(idx.map(x => r[x])), med(idx.map(x => g[x])), med(idx.map(x => b[x]))].map(Math.round);
+      const rgb = [med(idx.map(x => r[x]*gain[0])), med(idx.map(x => g[x]*gain[1])), med(idx.map(x => b[x]*gain[2]))].map(v => Math.min(255, Math.round(v)));
       const o = {a, b: b2, lab: l, rel: l.map((v, k) => v - body[k]), sp: sp ? med(idx.map(x => sp[x])) - bodySp : null, rgb};
       o.top = best(o, ALL)[0];
       return o;
     };
     const okW = ([a, b2]) => b2-a+1 >= minW && b2-a+1 <= N*0.22;
-    const bands = merged.filter(([a, b2]) => a > 0 && b2 < N-1 && okW([a, b2])).map(mk);
-    // seconda passata a soglia bassa: oro e argento su corpo chiaro hanno poco contrasto
+    // una banda attaccata allo sfondo è valida solo se abbastanza larga e non è l'ombra scura della testa
+    const atEdge = ([a, b2]) => a <= e0 || b2 >= e1;
+    const bands = [];
+    for (const w of runsAt(thr)) {
+      if (!okW(w)) continue;
+      if (atEdge(w) && (w[0] === 0 || w[1] === N-1)) continue;
+      const o = mk(w);
+      // ombra della testa: scura o metallica attaccata all'estremità (prima cifra e tolleranza non sono mai nere)
+      if (atEdge(w) && (w[1]-w[0]+1 < minW*1.5 || ['black','gold','silver','grey'].includes(o.top))) continue;
+      bands.push(o);
+    }
+    // seconda passata a soglia bassa: oro e argento hanno poco contrasto sul corpo
     if (bands.length >= 2 && bands.length <= 5) {
       const f = bands[0].a, l = bands[bands.length-1].b;
       let add = null, addGap = Infinity;
-      for (const w of runsAt(Math.max(4.5, thr * 0.5))) {
-        if (w[0] < bs0 || w[1] > bs1 || w[0] === 0 || w[1] === N-1 || !okW(w)) continue;
+      // contrasto locale: quanto la colonna è più scura del corpo vicino (resiste alle sfumature di luce lungo il corpo)
+      const wk = new Float32Array(N);
+      for (let x = e0; x <= e1; x++) {
+        const loc = []; for (let j = Math.max(e0, x-12); j <= Math.min(e1, x+12); j++) loc.push(L[j][0]);
+        loc.sort((p, q) => p - q);
+        const dip = loc[Math.floor(loc.length*0.75)] - L[x][0];
+        wk[x] = Math.max(dip * 0.6, Math.hypot(L[x][1]-body[1], L[x][2]-body[2]));
+      }
+      const weakRuns = []; let ws = -1;
+      for (let x = e0; x <= e1 + 1; x++) {
+        const on = x <= e1 && wk[x] > 9;
+        if (on && ws < 0) ws = x;
+        if (!on && ws >= 0) { weakRuns.push([ws, x-1]); ws = -1; }
+      }
+      for (const w of [...weakRuns, ...runsAt(Math.max(4.5, thr * 0.5))]) {
+        if (!okW(w) || atEdge(w)) continue;
         if (!(w[1] < f - 1 || w[0] > l + 1)) continue;
         const o = mk(w);
         if (o.top !== 'gold' && o.top !== 'silver') continue;
@@ -359,8 +406,7 @@ const Core = (() => {
       }
       if (add) { add.weak = true; bands.push(add); bands.sort((x, y) => x.a - y.a); }
     }
-    const bodyRgb = [0,1,2].map(k => { const arr = []; for (let x = 0; x < N; x++) if (dE(L[x], body) < 9) arr.push([r,g,b][k][x]); return Math.round(med(arr.length ? arr : [128])); });
-    return {bands, body, bodyRgb, bodyFrac: bestC / (N*0.6), thr, ends: [bs0, bs1]};
+    return {bands, body, bodyRgb: nom, bodyFrac: bestC / Math.max(1, c1 - c0), thr, ends: [e0, e1]};
   }
 
   function compute(ks) {
@@ -385,7 +431,13 @@ const Core = (() => {
     const opts = [false, true].map(rev => {
       const bs = rev ? [...bands].reverse() : bands;
       let score = 0; const ks = [];
-      for (let i = 0; i < n; i++) { const [k, d] = best(bs[i], allowed(n, i)); ks.push(k); score += d; }
+      for (let i = 0; i < n; i++) {
+        // a 4 bande le tolleranze reali sono quasi sempre oro, argento, marrone o rosso
+        const pen = k => n === 4 && ROLES[n][i] === 't' && !['gold','silver','brown','red'].includes(k) ? 8 : 0;
+        let bk = null, bd = Infinity;
+        for (const k of allowed(n, i)) { const d = dist(bs[i], k) + pen(k); if (d < bd) { bd = d; bk = k; } }
+        ks.push(bk); score += bd;
+      }
       if (n >= 4) {
         // lo spazio più largo sta prima della banda di tolleranza
         const tg = n === 6 ? n-3 : n-2, mg = n-2-tg;
@@ -453,8 +505,8 @@ const store = {
 let series = store.get('rc.series', 'E12');
 let wb = store.get('rc.wb', [1,1,1]);
 let items = store.get('rc.items', []);
-Core.setLearned(store.get('rc.learned', {}));
-const saveLearned = () => store.set('rc.learned', Core.getLearned());
+Core.setLearned(store.get('rc.learned2', {}));
+const saveLearned = () => store.set('rc.learned2', Core.getLearned());
 $('series').value = series;
 $('size').value = store.get('rc.size', 60);
 
